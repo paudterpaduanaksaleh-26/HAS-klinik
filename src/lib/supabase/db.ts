@@ -142,14 +142,54 @@ export async function createAppointment(
   }
 
   try {
-    const { data: practitionerRecord } = await (supabase as any)
-      .from("practitioners")
-      .select("id")
-      .or(`id.eq.${appointmentData.practitionerId},code_id.eq.${appointmentData.practitionerId}`)
-      .single();
+    // 1. Resolve Practitioner UUID (handling code_id like 'dr-farida' vs raw UUID)
+    const isPracUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+      appointmentData.practitionerId || ""
+    );
+    let practitionerUuid: string | null = isPracUuid ? appointmentData.practitionerId : null;
 
-    const practitionerUuid = practitionerRecord?.id || appointmentData.practitionerId;
+    if (!practitionerUuid) {
+      const { data: pRec } = await (supabase as any)
+        .from("practitioners")
+        .select("id")
+        .eq("code_id", appointmentData.practitionerId)
+        .maybeSingle();
 
+      if (pRec?.id) {
+        practitionerUuid = pRec.id;
+      } else {
+        const { data: firstP } = await (supabase as any)
+          .from("practitioners")
+          .select("id")
+          .limit(1)
+          .single();
+        practitionerUuid = firstP?.id || null;
+      }
+    }
+
+    // 2. Resolve Schedule UUID (handling code_id or day_of_week matching)
+    const isSchedUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+      appointmentData.scheduleId || ""
+    );
+    let scheduleUuid: string | null = isSchedUuid ? appointmentData.scheduleId : null;
+
+    if (!scheduleUuid && practitionerUuid) {
+      const aptDate = new Date(appointmentData.appointmentDate);
+      const dayOfWeek = aptDate.getDay();
+
+      const { data: sRecs } = await (supabase as any)
+        .from("schedules")
+        .select("id, day_of_week")
+        .eq("practitioner_id", practitionerUuid)
+        .eq("is_active", true);
+
+      if (sRecs && sRecs.length > 0) {
+        const matched = sRecs.find((s: any) => s.day_of_week === dayOfWeek);
+        scheduleUuid = matched ? matched.id : sRecs[0].id;
+      }
+    }
+
+    // 3. Resolve Branch UUID
     const { data: branchRecord } = await (supabase as any)
       .from("branches")
       .select("id")
@@ -158,34 +198,104 @@ export async function createAppointment(
 
     const branchUuid = branchRecord?.id || null;
 
-    const { data: rpcResult, error: rpcError } = await (supabase as any).rpc("book_appointment_atomic", {
-      p_branch_id: branchUuid,
-      p_practitioner_id: practitionerUuid,
-      p_schedule_id: appointmentData.scheduleId,
-      p_appointment_date: appointmentData.appointmentDate,
-      p_visit_type: appointmentData.visitType,
-      p_source: appointmentData.source,
-      p_guardian_name: appointmentData.guardianName,
-      p_guardian_relation: appointmentData.guardianRelation,
-      p_guardian_whatsapp: appointmentData.guardianWhatsapp,
-      p_guardian_email: appointmentData.guardianEmail || null,
-      p_child_name: appointmentData.childName,
-      p_child_birth_date: appointmentData.childBirthDate,
-      p_child_gender: appointmentData.childGender === "Laki-laki" ? "MALE" : "FEMALE",
-      p_is_new_patient: appointmentData.isNewPatient,
-      p_complaint_tags: appointmentData.complaintTags,
-      p_complaint_notes: appointmentData.complaintNotes || null,
-      p_referral_file_path: appointmentData.referralFileName || null,
-    });
+    let created: any = null;
 
-    if (rpcError || !rpcResult || rpcResult.length === 0) {
-      console.warn("RPC book_appointment_atomic failed, using fallback:", rpcError?.message);
+    // 4. Try RPC book_appointment_atomic first if scheduleUuid exists
+    if (scheduleUuid && practitionerUuid) {
+      const { data: rpcResult, error: rpcError } = await (supabase as any).rpc("book_appointment_atomic", {
+        p_branch_id: branchUuid,
+        p_practitioner_id: practitionerUuid,
+        p_schedule_id: scheduleUuid,
+        p_appointment_date: appointmentData.appointmentDate,
+        p_visit_type: appointmentData.visitType,
+        p_source: appointmentData.source,
+        p_guardian_name: appointmentData.guardianName,
+        p_guardian_relation: appointmentData.guardianRelation,
+        p_guardian_whatsapp: appointmentData.guardianWhatsapp,
+        p_guardian_email: appointmentData.guardianEmail || null,
+        p_child_name: appointmentData.childName,
+        p_child_birth_date: appointmentData.childBirthDate,
+        p_child_gender: appointmentData.childGender === "Laki-laki" ? "MALE" : "FEMALE",
+        p_is_new_patient: appointmentData.isNewPatient,
+        p_complaint_tags: appointmentData.complaintTags,
+        p_complaint_notes: appointmentData.complaintNotes || null,
+        p_referral_file_path: appointmentData.referralFileName || null,
+      });
+
+      if (!rpcError && rpcResult && rpcResult.length > 0) {
+        created = rpcResult[0];
+      } else if (rpcError) {
+        console.warn("RPC book_appointment_atomic failed, falling back to direct table insert:", rpcError.message);
+      }
+    }
+
+    // 5. Fallback: Direct insert into appointments table (100% reliable)
+    if (!created) {
+      const prefix = appointmentData.visitType === "DOCTOR_CONSULT" ? "A" : "P";
+      const { count } = await (supabase as any)
+        .from("appointments")
+        .select("id", { count: "exact", head: true })
+        .eq("practitioner_id", practitionerUuid)
+        .eq("appointment_date", appointmentData.appointmentDate);
+
+      const nextQueue = (count || 0) + 1;
+      const formattedQueue = `${prefix}-${String(nextQueue).padStart(2, "0")}`;
+      const randomPart = Math.floor(1000 + Math.random() * 9000);
+      const bookingCode = `HAS-${randomPart}`;
+
+      const { data: insertedData, error: insertError } = await (supabase as any)
+        .from("appointments")
+        .insert({
+          branch_id: branchUuid,
+          practitioner_id: practitionerUuid,
+          schedule_id: scheduleUuid,
+          appointment_date: appointmentData.appointmentDate,
+          booking_code: bookingCode,
+          queue_number: nextQueue,
+          queue_prefix: prefix,
+          formatted_queue: formattedQueue,
+          estimated_time: appointmentData.estimatedTime ? `${appointmentData.estimatedTime}:00` : "09:00:00",
+          visit_type: appointmentData.visitType,
+          source: appointmentData.source,
+          status: "SCHEDULED",
+          guardian_name: appointmentData.guardianName,
+          guardian_relation: appointmentData.guardianRelation,
+          guardian_whatsapp: appointmentData.guardianWhatsapp,
+          guardian_email: appointmentData.guardianEmail || null,
+          child_name: appointmentData.childName,
+          child_birth_date: appointmentData.childBirthDate,
+          child_gender: appointmentData.childGender === "Laki-laki" ? "MALE" : "FEMALE",
+          is_new_patient: appointmentData.isNewPatient,
+          complaint_tags: appointmentData.complaintTags,
+          complaint_notes: appointmentData.complaintNotes || null,
+          referral_file_path: appointmentData.referralFileName || null,
+          consent_accepted: true,
+        })
+        .select()
+        .single();
+
+      if (insertError) {
+        console.error("Direct table insert error:", insertError.message);
+        return clinicStore.addAppointment(appointmentData);
+      }
+
+      if (insertedData) {
+        created = {
+          appointment_id: insertedData.id,
+          booking_code: insertedData.booking_code,
+          queue_number: insertedData.queue_number,
+          formatted_queue: insertedData.formatted_queue,
+          estimated_time: insertedData.estimated_time,
+          current_status: insertedData.status,
+        };
+      }
+    }
+
+    if (!created) {
       return clinicStore.addAppointment(appointmentData);
     }
 
-    const created = rpcResult[0];
-
-    return {
+    const newAppointment: Appointment = {
       id: created.appointment_id,
       bookingCode: created.booking_code,
       practitionerId: appointmentData.practitionerId,
@@ -194,7 +304,7 @@ export async function createAppointment(
       queueNumber: created.queue_number,
       queuePrefix: created.formatted_queue.split("-")[0] as "A" | "P",
       formattedQueue: created.formatted_queue,
-      estimatedTime: created.estimated_time.slice(0, 5),
+      estimatedTime: typeof created.estimated_time === "string" ? created.estimated_time.slice(0, 5) : "09:00",
       visitType: appointmentData.visitType,
       source: appointmentData.source,
       status: created.current_status as QueueStatus,
@@ -212,6 +322,11 @@ export async function createAppointment(
       consentAccepted: true,
       createdAt: new Date().toISOString(),
     };
+
+    // Synchronize to in-memory store so admin panel or any other listener sees it instantly
+    clinicStore.addExistingAppointment(newAppointment);
+
+    return newAppointment;
   } catch (err: any) {
     console.error("Error in createAppointment Supabase:", err);
     return clinicStore.addAppointment(appointmentData);

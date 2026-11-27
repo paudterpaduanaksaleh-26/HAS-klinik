@@ -90,6 +90,15 @@ class ClinicDataStore {
     return newApt;
   }
 
+  addExistingAppointment(apt: Appointment): void {
+    const existing = this.appointments.findIndex((a) => a.id === apt.id || a.bookingCode === apt.bookingCode);
+    if (existing === -1) {
+      this.appointments.unshift(apt);
+    } else {
+      this.appointments[existing] = apt;
+    }
+  }
+
   updateAppointmentStatus(id: string, status: Appointment["status"]): Appointment | null {
     const idx = this.appointments.findIndex((a) => a.id === id);
     if (idx === -1) return null;
